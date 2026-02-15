@@ -42,7 +42,7 @@ from ..utils.logger import Tracker
 from ..utils.py_functional import convert_dict_to_str, timer, unflatten_dict
 from ..utils.seqlen_balancing import get_seqlen_balanced_partitions, log_seqlen_unbalance
 from ..workers.fsdp_workers import FSDPWorker
-from ..workers.reward import FunctionRewardManager
+from ..workers.reward import AutoRewardManager
 from .config import PPOConfig
 from .core_algos import (
     AdvantageEstimator,
@@ -110,8 +110,8 @@ class ResourcePoolManager:
         """Check if the resource pool can be satisfied in this ray cluster."""
         gpus_available = ray.available_resources().get("GPU", 0)
         gpus_required = self.get_num_gpus()
-        # if gpus_available < gpus_required:
-            # raise ValueError(f"Total available GPUs {gpus_available} is less than total desired GPUs {gpus_required}.")
+        if gpus_available < gpus_required:
+            raise ValueError(f"Total available GPUs {gpus_available} is less than total desired GPUs {gpus_required}.")
 
 
 def apply_kl_penalty(data: DataProto, kl_ctrl: KLController, kl_penalty="kl"):
@@ -142,12 +142,7 @@ def compute_advantage(data: DataProto, adv_estimator: AdvantageEstimator, gamma:
         "index": data.non_tensor_batch["uid"],
         "gamma": gamma,
         "lam": lam,
-        "data_type": data.non_tensor_batch["data_type"],
-        "problem_type": data.non_tensor_batch["problem_type"],
     }
-
-    # print(adv_inputs)
-
     if "values" in data.batch:
         adv_inputs["values"] = data.batch["values"]
 
@@ -175,8 +170,8 @@ class RayPPOTrainer:
         role_worker_mapping: dict[Role, Type[Worker]],
         resource_pool_manager: ResourcePoolManager,
         ray_worker_group_cls: Type[RayWorkerGroup] = RayWorkerGroup,
-        reward_fn: Optional[FunctionRewardManager] = None,
-        val_reward_fn: Optional[FunctionRewardManager] = None,
+        reward_fn: Optional[AutoRewardManager] = None,
+        val_reward_fn: Optional[AutoRewardManager] = None,
     ):
         self.tokenizer = tokenizer
         self.processor = processor

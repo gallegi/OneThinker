@@ -41,11 +41,9 @@ def apply_ulysses_patch(model_type: str) -> None:
     if not is_transformers_version_greater_than("4.54.0"):
         raise RuntimeError("Only support transformers >= 4.54.0.")
 
-
     if model_type in SUPPORTED_MODEL_TYPE:
         ALL_ATTENTION_FUNCTIONS["flash_attention_2"] = flash_attention_forward
     else:
-        #model_type = "qwen2_5_vl"
         raise NotImplementedError(f"Model architecture {model_type} is not supported yet.")
 
     if model_type in QWEN2_VL_MODELS:

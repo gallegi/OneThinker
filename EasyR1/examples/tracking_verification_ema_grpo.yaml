@@ -1,0 +1,114 @@
+data:
+  train_files: ""  # Override in run script: path to training JSON
+  val_files: ""
+  prompt_key: prompt
+  answer_key: answer
+  image_key: images
+  video_key: videos
+  image_dir: null  # Override in run script: base directory for image paths
+  video_fps: 2.0
+  max_prompt_length: 16384  # Multi-image input can be long
+  max_response_length: 2048  # Assessment + correction don't need very long responses
+  rollout_batch_size: 16  # Reduced for 8B model (script will override)
+  mini_rollout_batch_size: null
+  val_batch_size: 128
+  format_prompt: examples/tracking_verification_format_prompt.txt  # Appends output format instructions to each prompt
+  override_chat_template: null
+  shuffle: true
+  seed: 1
+  min_pixels: 3136      # 56x56 minimum per image patch
+  max_pixels: 401408     # ~634x634 per image (reasonable for multi-image; 5 images × 401408 ≈ 2M total)
+  filter_overlong_prompts: false
+
+algorithm:
+  adv_estimator: grpo  # GRPO (Group Relative Policy Optimization) for multi-component reward balancing
+  disable_kl: false         # With LoRA, ref model is free (just disables adapters on same model)
+  use_kl_loss: true
+  kl_penalty: low_var_kl
+  kl_coef: 1.0e-2
+  online_filtering: false   # Disabled: cold-start model produces all-zero rewards, filtering drops everything
+  filter_key: accuracy
+  filter_low: 0.0
+  filter_high: 1.0
+
+worker:
+  actor:
+    global_batch_size: 8  # Reduced for 8B model (script will override)
+    micro_batch_size_per_device_for_update: 1
+    micro_batch_size_per_device_for_experience: 1  # Lower for multi-image (more memory)
+    max_grad_norm: 1.0
+    padding_free: false
+    dynamic_batching: true
+    ulysses_size: 1
+    model:
+      model_path: "OneThink/OneThinker-SFT-Qwen3-8B"  # OneThinker SFT checkpoint from HuggingFace
+                                                       # Override in run script if needed
+      enable_gradient_checkpointing: true
+      trust_remote_code: true  # Required for OneThinker models
+      freeze_vision_tower: false
+      lora:
+        rank: 64          # LoRA rank (set to 0 to disable LoRA)
+        alpha: 64         # LoRA scaling factor
+        target_modules: all-linear
+        exclude_modules: .*visual.*  # Don't apply LoRA to vision tower (vLLM doesn't support ViT LoRA)
+    optim:
+      lr: 1.0e-5          # Higher LR for LoRA
+      weight_decay: 1.0e-2
+      strategy: adamw_bf16
+      lr_warmup_ratio: 0.0
+    fsdp:
+      enable_full_shard: true
+      enable_cpu_offload: false
+      enable_rank0_init: true
+      torch_dtype: bf16  # Required for Flash Attention 2 (supports bf16/fp16, not fp32)
+    offload:
+      offload_params: false
+      offload_optimizer: true   # Offload optimizer to CPU to save GPU memory
+
+  rollout:
+    n: 4                       # 4 rollouts per prompt
+    temperature: 1.0
+    top_p: 1.0
+    limit_images: 0            # 0 = no limit on images per sample
+    dtype: bf16                # Required for Flash Attention 2 (bf16/fp16, not fp32)
+    gpu_memory_utilization: 0.5  # Slightly increased for 8B model (adjust if OOM)
+    enforce_eager: false  # Can use PagedAttention for better memory efficiency with 8B model
+    enable_chunked_prefill: false
+    max_num_batched_tokens: 20480  # Must be > max_prompt_length + max_response_length (16384+2048=18432)
+    tensor_parallel_size: 2    # TP=2 for 8B model (adjust based on GPU memory)
+    disable_tqdm: true
+    val_override_config:
+      temperature: 0.7
+      top_p: 0.95
+      n: 1
+
+  ref:
+    fsdp:
+      enable_full_shard: true
+      enable_cpu_offload: false  # LoRA reuses actor module, no separate ref needed
+      enable_rank0_init: true
+    offload:
+      offload_params: false
+
+  reward:
+    reward_function: verl/reward_function/tracking_verification_reward.py:compute_score
+
+trainer:
+  total_epochs: 50
+  max_steps: null
+  project_name: sam3_vlm_tracking
+  experiment_name: tracking_verification_ema_grpo
+  logger: ["file", "wandb"]
+  nnodes: 1
+  n_gpus_per_node: 2  # Adjust based on tensor_parallel_size and available GPUs
+  max_try_make_batch: 20
+  val_freq: 1  # Validate every epoch to see model outputs
+  val_before_train: false
+  val_only: false
+  val_generations_to_log: 10  # Log more samples to debug
+  save_freq: 100
+  save_limit: 100000
+  save_model_only: false
+  save_checkpoint_path: checkpoints/tracking_verification_rl
+  load_checkpoint_path: null
+  find_last_checkpoint: true

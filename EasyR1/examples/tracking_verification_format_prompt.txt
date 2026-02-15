@@ -1,0 +1,10 @@
+{{content}}
+
+OUTPUT FORMAT (you MUST follow this exactly):
+<think>your reasoning here</think>
+<answer>{"assessment": "CORRECT"}</answer>
+or if incorrect:
+<think>your reasoning here</think>
+<answer>{"assessment": "INCORRECT", "boxes": [x1, y1, x2, y2]}</answer>
+
+Where [x1, y1, x2, y2] are the pixel coordinates of the correct bounding box for the target object in the final frame.

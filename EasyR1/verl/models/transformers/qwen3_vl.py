@@ -148,45 +148,10 @@ def _get_input_embeds(
         image_embeds, deepstack_image_embeds = model.visual(pixel_values, grid_thw=image_grid_thw)
         n_image_tokens = (input_ids == model.config.image_token_id).sum().item()
         n_image_features = image_embeds.shape[0]
-
-        # print('image',pixel_values.shape,image_grid_thw)
-
-        # import pdb
-        # pdb.set_trace()
-
-        # print('n_image_tokens', n_image_tokens)
-        # print('n_image_features', n_image_features)
-
-
         if n_image_tokens != n_image_features:
-            # raise ValueError(
-            #     f"Image features and image tokens do not match: tokens: {n_image_tokens}, features {n_image_features}"
-            # )
-
-            from datetime import datetime
-            import os, json
-            msg = f"[NOT ALIGN][image] tokens={int(n_image_tokens)} features={int(n_image_features)}"
-            print(msg)
-            _log_path = os.environ.get("BAD_SAMPLES_LOG", "./EasyR1/bad_samples.txt")
-            try:
-                with open(_log_path, "a", encoding="utf-8") as f:
-                    f.write(json.dumps({"time": datetime.now().isoformat(timespec="seconds"), "error": msg}, ensure_ascii=False) + "\n")
-            except Exception as _e:
-                print("[warn] log write failed:", _e)
-
-            need, have = int(n_image_tokens), int(n_image_features)
-            if have > need:
-                image_embeds = image_embeds[:need]
-                if deepstack_image_embeds is not None:
-                    deepstack_image_embeds = [e[:need] for e in deepstack_image_embeds]
-            elif have < need:
-                pad = need - have
-                z = torch.zeros((pad, image_embeds.size(-1)), dtype=image_embeds.dtype, device=image_embeds.device)
-                image_embeds = torch.cat([image_embeds, z], dim=0)
-                if deepstack_image_embeds is not None:
-                    deepstack_image_embeds = [torch.cat([e, torch.zeros((pad, e.size(-1)), dtype=e.dtype, device=e.device)], dim=0)
-                                            for e in deepstack_image_embeds]
-
+            raise ValueError(
+                f"Image features and image tokens do not match: tokens: {n_image_tokens}, features {n_image_features}"
+            )
 
         mask = input_ids == model.config.image_token_id
         mask_unsqueezed = mask.unsqueeze(-1)
@@ -201,44 +166,10 @@ def _get_input_embeds(
         video_embeds, deepstack_video_embeds = model.visual(pixel_values_videos, grid_thw=video_grid_thw)
         n_video_tokens = (input_ids == model.config.video_token_id).sum().item()
         n_video_features = video_embeds.shape[0]
-
-        # print('video',pixel_values_videos.shape,video_grid_thw)
-
-
-        #print('n_video_tokens', n_video_tokens)
-        #print('n_video_features', n_video_features)
-        # import pdb
-        # pdb.set_trace()
-
         if n_video_tokens != n_video_features:
-            # raise ValueError(
-            #     f"Video features and video tokens do not match: tokens: {n_video_tokens}, features {n_video_features}"
-            # )
-
-            from datetime import datetime
-            import os, json
-            msg = f"[NOT ALIGN][video] tokens={int(n_video_tokens)} features={int(n_video_features)}"
-            print(msg)
-            _log_path = os.environ.get("BAD_SAMPLES_LOG", "./EasyR1/bad_samples.txt")
-            try:
-                with open(_log_path, "a", encoding="utf-8") as f:
-                    f.write(json.dumps({"time": datetime.now().isoformat(timespec="seconds"), "error": msg}, ensure_ascii=False) + "\n")
-            except Exception as _e:
-                print("[warn] log write failed:", _e)
-
-            need, have = int(n_video_tokens), int(n_video_features)
-            if have > need:
-                video_embeds = video_embeds[:need]
-                if deepstack_video_embeds is not None:
-                    deepstack_video_embeds = [e[:need] for e in deepstack_video_embeds]
-            elif have < need:
-                pad = need - have
-                z = torch.zeros((pad, video_embeds.size(-1)), dtype=video_embeds.dtype, device=video_embeds.device)
-                video_embeds = torch.cat([video_embeds, z], dim=0)
-                if deepstack_video_embeds is not None:
-                    deepstack_video_embeds = [torch.cat([e, torch.zeros((pad, e.size(-1)), dtype=e.dtype, device=e.device)], dim=0)
-                                            for e in deepstack_video_embeds]
-
+            raise ValueError(
+                f"Video features and video tokens do not match: tokens: {n_video_tokens}, features {n_video_features}"
+            )
 
         mask = input_ids == model.config.video_token_id
         mask_unsqueezed = mask.unsqueeze(-1)
@@ -247,8 +178,6 @@ def _get_input_embeds(
 
         video_embeds = video_embeds.to(inputs_embeds.device, inputs_embeds.dtype)
         inputs_embeds = inputs_embeds.masked_scatter(video_mask, video_embeds)
-
-
 
     visual_pos_masks = None
     deepstack_visual_embeds = None
@@ -279,52 +208,10 @@ def _get_input_embeds(
         patch_dim = config.in_channels * config.temporal_patch_size * config.patch_size**2
         pixel_values = torch.zeros((16, patch_dim), dtype=inputs_embeds.dtype, device=inputs_embeds.device)
         image_grid_thw = torch.tensor([[1, 4, 4]], dtype=torch.long, device=inputs_embeds.device)
-        # image_embeds, _ = model.visual(pixel_values, grid_thw=image_grid_thw)
         image_embeds, dummy_deepstack_image_embeds = model.visual(pixel_values, grid_thw=image_grid_thw)
         inputs_embeds += 0.0 * image_embeds.mean()
         for emb in dummy_deepstack_image_embeds or []:
             inputs_embeds += 0.0 * emb.mean()
-
-    # for image-video mixed training
-    
-    if pixel_values is not None and pixel_values_videos is None:
-        config = model.config.vision_config
-        patch_dim = config.in_channels * config.temporal_patch_size * config.patch_size**2
-
-        _video_grid_thw = video_grid_thw if ('video_grid_thw' in locals() and video_grid_thw is not None) \
-            else torch.tensor([[2, 4, 4]], dtype=torch.long, device=inputs_embeds.device)
-        _T, _H, _W = _video_grid_thw[0].tolist()
-        _n_tokens = int(_T * _H * _W)
-
-        _dummy_video_pixels = torch.zeros((_n_tokens, patch_dim),
-                                        dtype=inputs_embeds.dtype,
-                                        device=inputs_embeds.device)
-
-        _video_embeds, _video_deepstack = model.visual(_dummy_video_pixels, grid_thw=_video_grid_thw)
-        inputs_embeds = inputs_embeds + 0.0 * _video_embeds.mean()
-        for _emb in _video_deepstack or []:
-            inputs_embeds = inputs_embeds + 0.0 * _emb.mean()
-
-
-    if pixel_values is None and pixel_values_videos is not None:
-        config = model.config.vision_config
-        patch_dim = config.in_channels * config.temporal_patch_size * config.patch_size**2
-
-        _image_grid_thw = image_grid_thw if ('image_grid_thw' in locals() and image_grid_thw is not None) \
-            else torch.tensor([[1, 4, 4]], dtype=torch.long, device=inputs_embeds.device)
-        _T, _H, _W = _image_grid_thw[0].tolist()
-        _n_tokens = int(_T * _H * _W)
-
-        _dummy_image_pixels = torch.zeros((_n_tokens, patch_dim),
-                                        dtype=inputs_embeds.dtype,
-                                        device=inputs_embeds.device)
-
-        _image_embeds, _image_deepstack = model.visual(_dummy_image_pixels, grid_thw=_image_grid_thw)
-        inputs_embeds = inputs_embeds + 0.0 * _image_embeds.mean()
-        for _emb in _image_deepstack or []:
-            inputs_embeds = inputs_embeds + 0.0 * _emb.mean()
-
-
 
     if attention_mask is not None:
         attention_mask = attention_mask.to(inputs_embeds.device)
@@ -335,8 +222,6 @@ def _get_input_embeds(
         "visual_pos_masks": visual_pos_masks,
         "deepstack_visual_embeds": deepstack_visual_embeds,
     }
-
-
 
 
 def qwen3_vl_base_forward(
@@ -361,6 +246,7 @@ def qwen3_vl_base_forward(
     kwargs.update(input_kwargs)  # avoid lora module to have multiple keyword arguments
     outputs = self.language_model(input_ids=None, **kwargs)
     return Qwen3VLModelOutputWithPast(last_hidden_state=outputs.last_hidden_state)
+
 
 def qwen3_vl_model_forward(
     self: "Qwen3VLForConditionalGeneration",

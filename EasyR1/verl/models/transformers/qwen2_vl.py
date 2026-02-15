@@ -140,51 +140,6 @@ def _get_input_embeds(
     video_grid_thw: Optional[torch.LongTensor] = None,
 ):
     inputs_embeds = model.get_input_embeddings()(input_ids)
-    # if pixel_values is not None:
-    #     pixel_values = pixel_values.type(model.visual.dtype)
-    #     image_embeds = model.visual(pixel_values, grid_thw=image_grid_thw)
-    #     n_image_tokens = (input_ids == model.config.image_token_id).sum().item()
-    #     n_image_features = image_embeds.shape[0]
-    #     if n_image_tokens != n_image_features:
-    #         raise ValueError(
-    #             f"Image features and image tokens do not match: tokens: {n_image_tokens}, features {n_image_features}"
-    #         )
-
-    #     mask = input_ids == model.config.image_token_id
-    #     mask_unsqueezed = mask.unsqueeze(-1)
-    #     mask_expanded = mask_unsqueezed.expand_as(inputs_embeds)
-    #     image_mask = mask_expanded.to(inputs_embeds.device)
-
-    #     image_embeds = image_embeds.to(inputs_embeds.device, inputs_embeds.dtype)
-    #     inputs_embeds = inputs_embeds.masked_scatter(image_mask, image_embeds)
-
-    # if pixel_values_videos is not None:
-    #     pixel_values_videos = pixel_values_videos.type(model.visual.dtype)
-    #     video_embeds = model.visual(pixel_values_videos, grid_thw=video_grid_thw)
-    #     n_video_tokens = (input_ids == model.config.video_token_id).sum().item()
-    #     n_video_features = video_embeds.shape[0]
-    #     if n_video_tokens != n_video_features:
-    #         raise ValueError(
-    #             f"Video features and video tokens do not match: tokens: {n_video_tokens}, features {n_video_features}"
-    #         )
-
-    #     mask = input_ids == model.config.video_token_id
-    #     mask_unsqueezed = mask.unsqueeze(-1)
-    #     mask_expanded = mask_unsqueezed.expand_as(inputs_embeds)
-    #     video_mask = mask_expanded.to(inputs_embeds.device)
-
-    #     video_embeds = video_embeds.to(inputs_embeds.device, inputs_embeds.dtype)
-    #     inputs_embeds = inputs_embeds.masked_scatter(video_mask, video_embeds)
-
-    # if pixel_values is None and pixel_values_videos is None:
-    #     config = model.config.vision_config
-    #     patch_dim = config.in_channels * config.temporal_patch_size * config.patch_size**2
-    #     pixel_values = torch.zeros((16, patch_dim), dtype=inputs_embeds.dtype, device=inputs_embeds.device)
-    #     image_grid_thw = torch.tensor([[1, 4, 4]], dtype=torch.long, device=inputs_embeds.device)
-    #     image_embeds = model.visual(pixel_values, grid_thw=image_grid_thw)
-    #     inputs_embeds += 0.0 * image_embeds.mean()
-    
-    # Image branch
     if pixel_values is not None:
         pixel_values = pixel_values.type(model.visual.dtype)
         image_embeds = model.visual(pixel_values, grid_thw=image_grid_thw)
@@ -202,20 +157,7 @@ def _get_input_embeds(
 
         image_embeds = image_embeds.to(inputs_embeds.device, inputs_embeds.dtype)
         inputs_embeds = inputs_embeds.masked_scatter(image_mask, image_embeds)
-    else:
-        # [NEW] When image is missing: use a tiny dummy input to "activate" the image branch (hook into the graph without changing values)
-        config = model.config.vision_config
-        patch_dim = config.in_channels * config.temporal_patch_size * (config.patch_size ** 2)
-        _dummy_pixels_img = torch.zeros(
-            (16, patch_dim),
-            dtype=inputs_embeds.dtype,
-            device=inputs_embeds.device
-        ).type(model.visual.dtype)
-        _dummy_grid_img = torch.tensor([[1, 4, 4]], dtype=torch.long, device=inputs_embeds.device)
-        _dummy_img_embeds = model.visual(_dummy_pixels_img, grid_thw=_dummy_grid_img)
-        inputs_embeds = inputs_embeds + 0.0 * _dummy_img_embeds.mean()  # Values unchanged, but graph/gradients connected
 
-    # Video branch
     if pixel_values_videos is not None:
         pixel_values_videos = pixel_values_videos.type(model.visual.dtype)
         video_embeds = model.visual(pixel_values_videos, grid_thw=video_grid_thw)
@@ -233,18 +175,14 @@ def _get_input_embeds(
 
         video_embeds = video_embeds.to(inputs_embeds.device, inputs_embeds.dtype)
         inputs_embeds = inputs_embeds.masked_scatter(video_mask, video_embeds)
-    else:
-        # [NEW] When video is missing: use a tiny dummy input to "activate" the video branch (hook into the graph without changing values)
+
+    if pixel_values is None and pixel_values_videos is None:
         config = model.config.vision_config
-        patch_dim = config.in_channels * config.temporal_patch_size * (config.patch_size ** 2)
-        _dummy_pixels_vid = torch.zeros(
-            (16, patch_dim),
-            dtype=inputs_embeds.dtype,
-            device=inputs_embeds.device
-        ).type(model.visual.dtype)
-        _dummy_grid_vid = torch.tensor([[1, 4, 4]], dtype=torch.long, device=inputs_embeds.device)
-        _dummy_vid_embeds = model.visual(_dummy_pixels_vid, grid_thw=_dummy_grid_vid)
-        inputs_embeds = inputs_embeds + 0.0 * _dummy_vid_embeds.mean()  # Values unchanged, but graph/gradients connected
+        patch_dim = config.in_channels * config.temporal_patch_size * config.patch_size**2
+        pixel_values = torch.zeros((16, patch_dim), dtype=inputs_embeds.dtype, device=inputs_embeds.device)
+        image_grid_thw = torch.tensor([[1, 4, 4]], dtype=torch.long, device=inputs_embeds.device)
+        image_embeds = model.visual(pixel_values, grid_thw=image_grid_thw)
+        inputs_embeds += 0.0 * image_embeds.mean()
 
     if attention_mask is not None:
         attention_mask = attention_mask.to(inputs_embeds.device)

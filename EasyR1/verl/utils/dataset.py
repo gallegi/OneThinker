@@ -1,5 +1,3 @@
-# 
-
 # Copyright 2024 Bytedance Ltd. and/or its affiliates
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -14,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
 import math
 import os
 from collections import defaultdict
@@ -31,90 +30,6 @@ from torch.utils.data import Dataset
 from transformers import PreTrainedTokenizer, ProcessorMixin
 
 from . import torch_functional as VF
-
-
-QUESTION_TEMPLATE = (
-    "{Question}\n"
-    "Please answer this question based on the visual content."
-    "Provide your thinking process between the <think> and </think> tags, and then give your final answer between the <answer> and </answer> tags."
-    "At the end, you must output the final answer in the format:\n"
-    "<answer><your_answer_here></answer>\n"
-)
-
-TYPE_TEMPLATE = {
-    "multiple choice": (
-        "Please provide only the single option letter (e.g., A, B, C, D, etc.) "
-        "within the <answer>...</answer> tags.\n"
-        "Example:\n<answer>A</answer>"
-    ),
-    "numerical": (
-        "Please provide only the numerical value within the <answer>...</answer> tags.\n"
-        "Example:\n<answer>3.14</answer>"
-    ),
-    "OCR": (
-        "Please provide only the transcribed text within the <answer>...</answer> tags.\n"
-        "Example:\n<answer>Hello World</answer>"
-    ),
-    "open-ended": (
-        "Please provide only your text answer within the <answer>...</answer> tags.\n"
-        "Example:\n<answer>The capital of France is Paris.</answer>"
-    ),
-    "regression": (
-        "Please provide only the numerical value within the <answer>...</answer> tags.\n"
-        "Example:\n<answer>42.7</answer>"
-    ),
-    "math": (
-        "Please provide only the final result (a number or LaTeX formula) within the <answer>...</answer> tags.\n"
-        "Example:\n<answer>$$-\\dfrac{3}{2}$$</answer>"
-    ),
-    "temporal grounding": (
-        "Please provide only the time span in seconds as JSON within the <answer>...</answer> tags.\n"
-        "Example:\n<answer>{\"time\": [12.3, 25.7]}</answer>"
-    ),
-    "spatial grounding": (
-        "Please provide only the bounding box as JSON with key 'boxes' within the <answer>...</answer> tags.\n"
-        "Example:\n<answer>{\"boxes\": [35, 227, 437, 932]}</answer>"
-    ),
-    "spatial-temporal grounding": (
-        "Please provide only the time span in seconds and bounding boxes as JSON within the <answer>...</answer> tags.\n"
-        "You MUST output one bounding box for every integer second within the given time span (inclusive).\n"
-        "Example:\n"
-        "<answer>{\"time\": [8.125, 13.483], \"boxes\": {\"9\": [317, 422, 582, 997], "
-        "\"10\": [332, 175, 442, 369], \"11\": [340, 180, 450, 370]}}</answer>\n"
-        "Note: Each key in 'boxes' must be an integer second within the span, and its value must be a 4-number bounding box [x1, y1, x2, y2]."
-    ),
-    "tracking": (
-        "Please track the target object throughout the video and provide one bounding box per second, "
-        "ONLY up to 32 seconds, within the <answer>...</answer> tags.\n"
-        "Example:\n"
-        "<answer>{\"boxes\": {\"1\": [405, 230, 654, 463], \"2\": [435, 223, 678, 446], ..., "
-        "\"32\": [415, 203, 691, 487]}}</answer>\n"
-        "Note: Each key in 'boxes' must correspond to a second (1, 2, 3, ..., 32) and contain a 4-number bounding box [x1, y1, x2, y2]."
-    ),
-    "segmentation_image": (
-        "This task prepares inputs for image object segmentation with a specialized model (e.g., SAM2).\n"
-        "Please provide ONE bounding box, 3 positive points (clearly INSIDE the object), and 3 negative points "
-        "(clearly OUTSIDE the object) within the <answer>...</answer> tags.\n"
-        "Choose informative points that help distinguish object vs. background. Prefer negatives on clear non-object "
-        "pixels INSIDE the box when safe; otherwise place them just outside on obvious background. "
-        "Negatives must NEVER be on the object or on its boundary.\n"
-        "Example:\n"
-        "<answer>{\"boxes\": [x1, y1, x2, y2], \"positive_points\": [[x,y],[x,y],[x,y]], "
-        "\"negative_points\": [[x,y],[x,y],[x,y]]}</answer>"
-    ),
-    "segmentation_video": (
-        "This task prepares inputs for video object segmentation with a specialized model (e.g., SAM2).\n"
-        "Please select ONE representative time (in seconds), and provide ONE bounding box, "
-        "3 positive points (clearly INSIDE the object), and 3 negative points (clearly OUTSIDE the object) "
-        "within the <answer>...</answer> tags.\n"
-        "Choose informative points that help distinguish object vs. background. Prefer negatives on clear non-object "
-        "pixels INSIDE the box when safe; otherwise place them just outside on obvious background. "
-        "Negatives must NEVER be on the object or on its boundary.\n"
-        "Example:\n"
-        "<answer>{\"time\": <time_in_seconds>, \"boxes\": [x1, y1, x2, y2], "
-        "\"positive_points\": [[x,y],[x,y],[x,y]], \"negative_points\": [[x,y],[x,y],[x,y]]}</answer>"
-    )
-}
 
 
 def collate_fn(features: list[dict[str, Any]]) -> dict[str, Any]:
@@ -146,8 +61,6 @@ def process_image(
     elif isinstance(image, bytes):
         image = Image.open(BytesIO(image))
 
-    # print(max_pixels)
-
     image.load()  # avoid "Too many open files" errors
     if max_pixels is not None and (image.width * image.height) > max_pixels:
         resize_factor = math.sqrt(max_pixels / (image.width * image.height))
@@ -166,10 +79,10 @@ def process_image(
 
 
 def process_video(
-    video: str, min_pixels: int = 4*32*32, max_pixels: int = 64*32*32, max_frames: int = 128, video_fps: float = 2, return_fps: bool = False
-):
-    vision_info = {"video": video, "min_pixels": min_pixels, "max_pixels": max_pixels, "max_frames": max_frames, "fps": video_fps}
-    return fetch_video(vision_info, image_patch_size=16, return_video_sample_fps=return_fps, return_video_metadata=return_fps)
+    video: str, min_pixels: Optional[int], max_pixels: Optional[int], video_fps: float, return_fps: bool = False
+) -> Union[list[ImageObject], tuple[list[ImageObject], list[float]]]:
+    vision_info = {"video": video, "min_pixels": min_pixels, "max_pixels": max_pixels, "fps": video_fps}
+    return fetch_video(vision_info, return_video_sample_fps=return_fps)
 
 
 class RLHFDataset(Dataset):
@@ -237,30 +150,13 @@ class RLHFDataset(Dataset):
                 num_proc=filter_overlong_prompts_workers,
             )
 
-
     def _build_messages(self, example: dict[str, Any]) -> list[dict[str, Any]]:
         prompt_str: str = example[self.prompt_key]
         if self.format_prompt:
             format_prompt = Template(self.format_prompt.strip())
             prompt_str = format_prompt.render(content=prompt_str)
 
-        data_type = (example.get("data_type") or "").strip().lower()
-        pt = example.get("problem_type") or ""
-        question = prompt_str  
-
-        if (pt == "multiple choice") and isinstance(example.get("options"), list) and example["options"]:
-            opts = "\n".join(example["options"])
-            question = f"{question}\nOptions:\n{opts}"
-
-        if pt == "segmentation":
-            type_key = "segmentation_video" if data_type == "video" else "segmentation_image"
-        else:
-            type_key = pt
-
-        tail = TYPE_TEMPLATE.get(type_key, "")
-        prompt_str = QUESTION_TEMPLATE.format(Question=question) + tail
-
-        if self.image_key in example and isinstance(example.get(self.image_key), list) and len(example.get(self.image_key)) > 0:
+        if self.image_key in example:
             # https://huggingface.co/docs/transformers/en/tasks/image_text_to_text
             content_list = []
             for i, content in enumerate(prompt_str.split("<image>")):
@@ -270,10 +166,8 @@ class RLHFDataset(Dataset):
                 if content:
                     content_list.append({"type": "text", "text": content})
 
-            # print(content_list)
-
             return [{"role": "user", "content": content_list}]
-        elif self.video_key in example and isinstance(example.get(self.video_key), list) and len(example.get(self.video_key)) > 0:
+        elif self.video_key in example:
             content_list = []
             for i, content in enumerate(prompt_str.split("<video>")):
                 if i != 0:
@@ -282,37 +176,25 @@ class RLHFDataset(Dataset):
                 if content:
                     content_list.append({"type": "text", "text": content})
 
-            # print(content_list)
-
             return [{"role": "user", "content": content_list}]
         else:
             return [{"role": "user", "content": prompt_str}]
 
-
     def _filter_overlong_prompts(self, example: dict[str, Any]) -> bool:
         messages = self._build_messages(example)
-        if self.image_key in example and isinstance(example.get(self.image_key), list) and len(example.get(self.image_key)) > 0:
+        if self.image_key in example:
             prompt = self.processor.apply_chat_template(messages, add_generation_prompt=True, tokenize=False)
             images = example[self.image_key]
-            try:
-                if self.image_dir is not None and len(images) != 0 and isinstance(images[0], str):  # image paths
-                    images = [os.path.join(self.image_dir, image) for image in images]
-
-            except Exception as e:
-                print(f"images type: {type(images)} | value: {images}")
-                print("full example:", example)
-
-
+            if self.image_dir is not None and len(images) != 0 and isinstance(images[0], str):  # image paths
+                images = [os.path.join(self.image_dir, image) for image in images]
 
             processed_images = [] if len(images) != 0 else None  # text-only data
             for image in images:
                 processed_images.append(process_image(image, self.min_pixels, self.max_pixels))
 
             model_inputs = self.processor(processed_images, [prompt], add_special_tokens=False, return_tensors="pt")
-            
-            print(images, model_inputs["input_ids"].size(-1))
             return model_inputs["input_ids"].size(-1) <= self.max_prompt_length
-        elif self.video_key in example and isinstance(example.get(self.video_key), list) and len(example.get(self.video_key)) > 0:
+        elif self.video_key in example:
             prompt = self.processor.apply_chat_template(messages, add_generation_prompt=True, tokenize=False)
             videos = example[self.video_key]
             if self.image_dir is not None and len(videos) != 0 and isinstance(videos[0], str):  # video paths
@@ -320,12 +202,11 @@ class RLHFDataset(Dataset):
 
             processed_videos = [] if len(videos) != 0 else None  # text-only data
             for video in videos:
-                processed_videos.append(process_video(video))
+                processed_videos.append(process_video(video, self.min_pixels, self.max_pixels, self.video_fps))
 
             model_inputs = self.processor(
                 videos=processed_videos, text=[prompt], add_special_tokens=False, return_tensors="pt"
             )
-            # print(videos, model_inputs["input_ids"].size(-1))
             return model_inputs["input_ids"].size(-1) <= self.max_prompt_length
         else:
             input_ids = self.tokenizer.apply_chat_template(messages, add_generation_prompt=True)
@@ -339,7 +220,7 @@ class RLHFDataset(Dataset):
         messages = self._build_messages(example)
         example.pop(self.prompt_key, None)
 
-        if self.image_key in example and isinstance(example.get(self.image_key), list) and len(example.get(self.image_key)) > 0:
+        if self.image_key in example:
             prompt = self.processor.apply_chat_template(messages, add_generation_prompt=True, tokenize=False)
             images = example.pop(self.image_key)
             if self.image_dir is not None and len(images) != 0 and isinstance(images[0], str):  # image paths
@@ -353,7 +234,9 @@ class RLHFDataset(Dataset):
             input_ids = model_inputs.pop("input_ids")[0]
             attention_mask = model_inputs.pop("attention_mask")[0]
             example["multi_modal_data"] = {"images": images}
-        elif self.video_key in example and isinstance(example.get(self.video_key), list) and len(example.get(self.video_key)) > 0:
+            # Keep a copy of image paths for downstream use (e.g. reward visualization)
+            example["image_paths"] = json.dumps([str(p) for p in images])
+        elif self.video_key in example:
             prompt = self.processor.apply_chat_template(messages, add_generation_prompt=True, tokenize=False)
             videos = example.pop(self.video_key)
             if self.image_dir is not None and len(videos) != 0 and isinstance(videos[0], str):  # video paths
@@ -363,27 +246,16 @@ class RLHFDataset(Dataset):
             video_fps_list = []
             for video in videos:
                 processed_video, video_fps = process_video(
-                    video, return_fps=True
+                    video, self.min_pixels, self.max_pixels, self.video_fps, return_fps=True
                 )
-                video_kwargs = {"do_sample_frames": False}
                 processed_videos.append(processed_video)
-
-
                 video_fps_list.append(video_fps)
 
-            # print([prompt])
-            if processed_video is not None:
-                # print(processed_video)
-                # print(video_kwargs)
-                # print(processed_video[0].shape)
-                processed_video, video_metadatas = processed_video
-                processed_video, video_metadatas = [processed_video], [video_metadatas]
-            else:
-                video_metadatas = None
-            model_inputs= self.processor(text=[prompt], videos=processed_video, add_special_tokens=False, video_metadata=video_metadatas, return_tensors="pt", do_resize=False, **video_kwargs)
-
-            # print(videos, model_inputs["input_ids"].size(-1))
-
+            model_inputs = self.processor(
+                videos=processed_videos, text=[prompt], add_special_tokens=False, return_tensors="pt"
+            )
+            if "second_per_grid_ts" in self.processor.model_input_names:
+                model_inputs["second_per_grid_ts"] = [2.0 / video_sample_fps for video_sample_fps in video_fps_list]
 
             input_ids = model_inputs.pop("input_ids")[0]
             attention_mask = model_inputs.pop("attention_mask")[0]
@@ -394,24 +266,10 @@ class RLHFDataset(Dataset):
             input_ids = model_inputs.pop("input_ids")[0]
             attention_mask = model_inputs.pop("attention_mask")[0]
 
-
-        if "images" in example: 
-            example.pop("images")
-        elif "videos" in example:
-            example.pop("videos")
-
-        # print(example)
-
-        # print(example.keys())
-
-
         if self.processor is not None and "Qwen2VLImageProcessor" in self.processor.image_processor.__class__.__name__:
             # qwen-vl mrope
             if "Qwen3VLProcessor" in self.processor.__class__.__name__:
                 from ..models.transformers.qwen3_vl import get_rope_index
-
-
-
             else:
                 from ..models.transformers.qwen2_vl import get_rope_index
 
@@ -451,10 +309,4 @@ class RLHFDataset(Dataset):
         example["position_ids"] = position_ids
         example["raw_prompt_ids"] = raw_prompt_ids
         example["ground_truth"] = example.pop(self.answer_key)
-
-        # print(example)
-        # print(input_ids.shape)
-
-
-        # print(example)
         return example

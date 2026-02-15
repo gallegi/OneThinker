@@ -80,10 +80,10 @@ class AdvantageEstimator(str, Enum):
 
     GAE = "gae"
     GRPO = "grpo"
+    GRPO_PASSK = "grpo_passk"
     REINFORCE_PLUS_PLUS = "reinforce_plus_plus"
     REMAX = "remax"
     RLOO = "rloo"
-    EMA_GRPO = "ema_grpo" 
 
 
 ADV_ESTIMATOR_MAP: dict[str, Any] = {}
@@ -152,13 +152,18 @@ def compute_gae_advantage_return(
             shape: (bs, response_length)
 
     """
+    nextvalues = 0
     lastgaelam = 0
     advantages_reversed = []
     gen_len = token_level_rewards.shape[-1]
     for t in reversed(range(gen_len)):
-        nextvalues = values[:, t + 1] if t < gen_len - 1 else 0.0
         delta = token_level_rewards[:, t] + gamma * nextvalues - values[:, t]
-        lastgaelam = delta + gamma * lam * lastgaelam
+        gaelam = delta + gamma * lam * lastgaelam
+
+        if response_mask[:, t]:  # skip values and TD-error on observation tokens
+            nextvalues = values[:, t]
+            lastgaelam = gaelam
+
         advantages_reversed.append(lastgaelam)
 
     advantages = torch.stack(advantages_reversed[::-1], dim=1)
@@ -167,7 +172,6 @@ def compute_gae_advantage_return(
     return advantages, returns
 
 
-# NOTE(sgm): this implementation only consider outcome supervision, where the reward is a scalar.
 @register_adv_estimator(AdvantageEstimator.GRPO)
 def compute_grpo_outcome_advantage(
     token_level_rewards: torch.Tensor, response_mask: torch.Tensor, index: torch.Tensor, eps: float = 1e-6, **kwargs
@@ -212,309 +216,53 @@ def compute_grpo_outcome_advantage(
     return returns, returns
 
 
-
-
-
-
-class _EmaStdTracker:
-    """
-    Maintain EMA first moment E[X] and second moment E[X^2] for each "task key",
-    and compute std = sqrt(E[X^2] - (E[X])^2).
-    - Here X refers to the "Outcome score" (a single scalar obtained by summing token-level rewards over time).
-    - The statistics are persistent only within a single process / rank; in multi-process settings,
-      each process maintains its own tracker (for global consistency, use all-reduce or save to trainer state externally).
-    - Benefit of EMA: adaptive to non-stationary distributions; meanwhile avoids over-reliance on early statistics
-      (the effective memory length is controlled by decay).
-    """
-    def __init__(self, decay: float = 0.99, min_std: float = 1e-3):
-        self.decay = decay          # EMA decay factor; larger means longer memory
-        self.min_std = min_std      # Lower bound of std for numerical stability to avoid division by zero
-        # Mapping: task_key -> { "m1": E[X], "m2": E[X^2], "initialized": bool }
-        self.state: dict[str, dict[str, float]] = {}
-
-    def get_std(self, key: str) -> float:
-        """
-        Get the current EMA standard deviation of the given task.
-        If uninitialized, return min_std (a conservative value to avoid explosion / NaN at the beginning).
-        """
-        s = self.state.get(key)
-        if not s or not s.get("initialized", False):
-            return self.min_std
-        # Numerical stability: E[X^2] - (E[X])^2 can be slightly negative due to floating-point errors; clamp it
-        var = max(s["m2"] - s["m1"] * s["m1"], 0.0)
-        # Also clamp std with a lower bound to prevent scaling explosion caused by extremely small variance
-        return float(max(var, self.min_std ** 2) ** 0.5)
-
-    def update_with_batch_scores(self, key: str, scores: torch.Tensor):
-        """
-        Update EMA first and second moments using the "current batch of outcome scores" for this task.
-        Convention: normalization uses the *old EMA values*, and EMA is updated *afterward* using this batch,
-        to avoid bias caused by "seeing itself".
-        """
-        if scores.numel() == 0:
-            return
-        x = scores.float()
-        # Directly use mean and second moment for EMA (not unbiased variance;
-        # EMA itself is a biased estimator but is more robust for online / non-stationary settings)
-        m1_batch = x.mean().item()
-        m2_batch = (x * x).mean().item()
-
-        s = self.state.get(key)
-        if s is None or not s.get("initialized", False):
-            # First time seeing this task: initialize with current batch statistics
-            self.state[key] = {"m1": m1_batch, "m2": m2_batch, "initialized": True}
-        else:
-            d = self.decay
-            s["m1"] = d * s["m1"] + (1.0 - d) * m1_batch
-            s["m2"] = d * s["m2"] + (1.0 - d) * m2_batch
-            s["initialized"] = True
-
-    # ===== NEW: get the current EMA mean for this task (return 0.0 if uninitialized) =====
-    def get_mean(self, key: str) -> float:
-        """
-        Return the current EMA mean (E[X]) of the task. Return 0.0 if uninitialized.
-        (Used only for logging / monitoring; not involved in algorithmic scaling; no clipping applied.)
-        """
-        s = self.state.get(key)
-        if not s or not s.get("initialized", False):
-            return 0.0
-        return float(s["m1"])
-
-    # ===== NEW: print means and stds in two lines =====
-    def log_means_and_stds(
-        self,
-        keys: list[str] | None = None,
-        print_fn=None,
-        tag_means: str = "EMA_MEAN",
-        tag_stds: str = "EMA_STD",
-        digits: int = 6,
-        sort_keys: bool = True,
-    ) -> None:
-        """
-        Print in two lines:
-          [EMA_MEAN] task=mean:...
-          [EMA_STD]  task=std:...
-        """
-        if print_fn is None:
-            print_fn = print
-        if keys is None:
-            keys = list(self.state.keys())
-        if sort_keys:
-            keys = sorted(keys)
-        if not keys:
-            try:
-                print_fn(f"[{tag_means}] (empty)")
-                print_fn(f"[{tag_stds}] (empty)")
-            except Exception:
-                pass
-            return
-
-        mean_line = "[{tag}] ".format(tag=tag_means) + ", ".join(
-            f"{k}=mean:{self.get_mean(k):.{digits}f}" for k in keys
-        )
-        std_line = "[{tag}] ".format(tag=tag_stds) + ", ".join(
-            f"{k}=std:{self.get_std(k):.{digits}f}" for k in keys
-        )
-        try:
-            print_fn(mean_line)
-            print_fn(std_line)
-        except Exception:
-            # Defensive: avoid logger / print_fn failure affecting training
-            pass
-
-
-
-
-
-# Global (process-local) singleton; for cross-process sharing, synchronize outside
-_EMA_STD_TRACKER = _EmaStdTracker()
-
-
-# ===== NEW: task key generation function =====
-def _task_key_of(sample_problem_type: str, sample_data_type: str | None) -> str:
-    """
-    Task partition rule:
-    - By default, aggregate by problem_type;
-    - If problem_type == "segmentation", further split by data_type into
-      "segmentation/image" and "segmentation/video".
-    """
-    if sample_problem_type == "segmentation":
-        dt = (sample_data_type or "").lower()
-        if dt in ("video", "image"):
-            return f"segmentation/{dt}"
-    return sample_problem_type
-
-
-
-@register_adv_estimator(AdvantageEstimator.EMA_GRPO)
-def compute_ema_grpo_outcome_advantage(
-    token_level_rewards: torch.Tensor,        # (bs, response_length)
-    response_mask: torch.Tensor,              # (bs, response_length)
-    index,                                    # (bs,) group id: numpy array / list[str] / torch.Tensor (same prompt shares)
-    problem_type,                             # (bs,) numpy/list/torch.Tensor: strings
-    data_type=None,                           # (bs,) numpy/list/torch.Tensor/None: strings; only used to split segmentation image/video
-    # ===== Tunable hyperparameters (can be passed through AlgorithmConfig) =====
-    ema_decay: float = 0.99,                  # EMA decay; can be smaller (e.g., 0.97) for non-stationary tasks
-    min_std: float = 1e-3,                    # Lower bound for numerical stability
-    use_group_mean_centering: bool = True,    # Whether to keep GRPO-style group-wise mean-centering (recommended True)
-    eps: float = 1e-6,                        # Division-by-zero protection during scaling
-    # NEW: guard rail: fallback to group std if the threshold is exceeded (default ±5)
-    guard_abs_max: float = 5.0,
-    **kwargs,
+@register_adv_estimator(AdvantageEstimator.GRPO_PASSK)
+def compute_grpo_passk_outcome_advantage(
+    token_level_rewards: torch.Tensor, response_mask: torch.Tensor, index: torch.Tensor, eps: float = 1e-6, **kwargs
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """
-    EMA-GRPO (Outcome supervision):
-    1) Keep GRPO-style group-wise mean-centering (samples with the same index are centered),
-       to reduce intra-group variance;
-    2) No longer use "group std" for scaling; instead use "task-level EMA std";
-    3) **First update EMA using current batch scores (including initialization),
-       then scale using the "updated" std**,
-       i.e., statistics that have "seen themselves", improving responsiveness to non-stationary distributions;
-    4) **Guard rail**: if after scaling with "task-level std", any value in a group
-       (same index) exceeds [-guard_abs_max, +guard_abs_max],
-       then that group falls back to "group std" scaling (only that group is affected).
+    Compute advantage for Pass@k using a GRPO-style outcome reward formulation.
+    Only the best response per group gets a non-zero advantage: r_max - r_second_max.
+
+    Implemented as described in https://arxiv.org/abs/2503.19595.
+
+    Args:
+        token_level_rewards: `(torch.Tensor)`
+            shape: (bs, response_length)
+        response_mask: `(torch.Tensor)`
+            shape: (bs, response_length)
+        index: `(torch.Tensor)`
+            shape: (bs,)
+        eps: `(float)`
+            epsilon value to avoid division by zero
+
     Returns:
-        advantages: (bs, response_length)
-        returns:    (bs, response_length)
+        advantages: `(torch.Tensor)`
+            shape: (bs, response_length)
+        returns: `(torch.Tensor)`
+            shape: (bs, response_length)
+
     """
-    # —— Device / dtype alignment (consistent with original file conventions) ——
-    device = token_level_rewards.device
-    dtype = token_level_rewards.dtype
-
-    # —— Set global tracker hyperparameters (if desired to set only once, one can add a flag;
-    # here we directly assign for clarity) ——
-    _EMA_STD_TRACKER.decay = float(ema_decay)
-    _EMA_STD_TRACKER.min_std = float(min_std)
-
-    # —— Convert index / problem_type / data_type to Python lists uniformly
-    # (robustly handling numpy / torch / list) ——
-    def _to_list(x):
-        if x is None:
-            return None
-        if torch.is_tensor(x):
-            x = x.tolist()
-        else:
-            try:
-                import numpy as _np
-                if isinstance(x, _np.ndarray):
-                    x = x.tolist()
-            except Exception:
-                pass
-        if not isinstance(x, (list, tuple)):
-            x = list(x)
-        return x
-
-    index_list = _to_list(index)
-    problem_type_list = _to_list(problem_type)
-    data_type_list = _to_list(data_type)
-
-    # Note: index may be UUID or any hashable object; convert to str uniformly as the grouping key
-    index_keys = [str(g) for g in index_list]
-
-    # —— Aggregate token-level reward into a single "Outcome score":
-    # in most scenarios, only the last token is outcome and others are 0 ——
-    scores = token_level_rewards.sum(dim=-1)  # (bs,)
+    scores = token_level_rewards.sum(dim=-1)
+    advantages = torch.zeros_like(scores)
+    id2score = defaultdict(list)
+    id2indices = defaultdict(list)
 
     bsz = scores.shape[0]
-
-    # —— Group sample positions by "task key" ——
-    # Task partition rule: default by problem_type;
-    # if problem_type == "segmentation", further split by data_type
-    def _task_key_of(sample_problem_type: str, sample_data_type: str | None) -> str:
-        if sample_problem_type == "segmentation":
-            dt = (sample_data_type or "").lower()
-            if dt in ("video", "image"):
-                return f"segmentation/{dt}"
-        return sample_problem_type
-
-    task_to_pos: dict[str, list[int]] = {}
     for i in range(bsz):
-        pt = str(problem_type_list[i]) if problem_type_list is not None else ""
-        dt = None
-        if pt == "segmentation" and data_type_list is not None:
-            dt = str(data_type_list[i]) if i < len(data_type_list) else None
-        key = _task_key_of(pt, dt)
-        task_to_pos.setdefault(key, []).append(i)
+        id2score[index[i]].append(scores[i])
+        id2indices[index[i]].append(i)
 
-    # —— Group-wise mean-centering (multiple samples with the same index) ——
-    centered = scores.clone()
-    gid_to_pos: dict[str, list[int]] = {}
-    for i, gid in enumerate(index_keys):
-        gid_to_pos.setdefault(gid, []).append(i)
+    for idx in id2score:
+        assert len(id2score[idx]) > 1, "GRPO needs rollout.n > 1."
+        rewards = torch.tensor(id2score[idx])
+        topk, topk_idx = torch.topk(rewards, k=2)
+        r_max, r_second_max = topk[0], topk[1]
+        i_max = id2indices[idx][topk_idx[0]]
+        advantages[i_max] = (r_max - r_second_max) / (torch.std(torch.tensor(id2score[idx])) + eps)
 
-    if use_group_mean_centering:
-        for gid, pos_list in gid_to_pos.items():
-            # GRPO / EMA-GRPO assumption: each group must have at least 2 samples
-            assert len(pos_list) > 1, "EMA-GRPO requires rollout.n > 1 per group (same index)."
-            g = scores[pos_list]
-            g_mean = g.mean()
-            centered[pos_list] = g - g_mean
-    else:
-        # If centering is disabled, this is a no-op; keep shape consistency
-        centered = centered - 0.0
-
-    # =========================
-    # First use "current batch scores" to **update / initialize**
-    # the EMA statistics for each task,
-    # then read the "updated" task std for scaling.
-    # =========================
-
-    # First update / initialize EMA for each task using this batch's scores
-    for key, pos_list in task_to_pos.items():
-        _EMA_STD_TRACKER.update_with_batch_scores(key, scores[pos_list])
-
-    # 【Logging】current task stds (statistics already include this batch)
-    _EMA_STD_TRACKER.log_means_and_stds(
-        keys=None,
-        tag_means="EMA_MEAN(after_update)",
-        tag_stds="EMA_STD(after_update)",
-    )
-
-
-    # Then read the "updated" std for scaling (statistics that have "seen themselves")
-    scaled = centered.clone()
-
-    # —— For each "task key", further split into "groups" (same index) for guard-rail checking ——
-    from collections import defaultdict as _dd
-    for key, task_pos in task_to_pos.items():
-        task_std = _EMA_STD_TRACKER.get_std(key)  # already includes contribution from this batch
-
-        # Under this task, further group samples by "group id (index_keys)"
-        group_to_pos: dict[str, list[int]] = _dd(list)
-        for i in task_pos:
-            group_to_pos[index_keys[i]].append(i)
-
-        # For each group, first try scaling with "task-level std";
-        # if any value exceeds the guard, fall back to "group std"
-        for gid, gpos in group_to_pos.items():
-            # 1) First scale this group with the task-level std
-            tmp = centered[gpos] / (task_std + eps)
-
-            # 2) Guard check: if any value exceeds [-guard_abs_max, +guard_abs_max], fall back
-            if torch.any(torch.abs(tmp) > guard_abs_max):
-                # Group std: follow original GRPO logic, use the group-wise std of scores
-                g_scores = scores[gpos].float()
-                g_std = torch.std(g_scores, unbiased=False).item()
-                scaled[gpos] = centered[gpos] / (g_std + eps)
-            else:
-                # No violation: keep task-level std scaling
-                scaled[gpos] = tmp
-
-    # —— Broadcast back to token dimension and multiply by mask
-    # (same return convention as the original implementation: for pure outcome,
-    #  advantages == returns) ——
-    if response_mask.device != device:
-        response_mask = response_mask.to(device)
-    if not torch.is_floating_point(response_mask):
-        response_mask = response_mask.to(dtype)
-
-    returns = scaled.to(dtype).unsqueeze(-1) * response_mask  # (bs, T)
-    advantages = returns  # Pure outcome supervision: A = R
-
-    return advantages, returns
-
-
-
+    returns = advantages.unsqueeze(-1) * response_mask
+    return returns, returns
 
 
 @register_adv_estimator(AdvantageEstimator.RLOO)
@@ -617,9 +365,9 @@ def compute_remax_outcome_advantage(
             shape: (bs, response_length)
 
     """
-    scores = token_level_rewards.sum(dim=-1) - reward_baselines
-    returns = scores.unsqueeze(-1) * response_mask
-    return returns, returns
+    advantages = (token_level_rewards.sum(dim=-1) - reward_baselines) * response_mask
+    returns = (token_level_rewards * response_mask).flip(dims=(-1,)).cumsum(dim=-1).flip(dims=(-1,))
+    return advantages, returns
 
 
 def compute_rewards(
@@ -667,7 +415,11 @@ def compute_policy_loss(
     clip_ratio_low: float,
     clip_ratio_high: float,
     clip_ratio_dual: float,
+    tau_positive: float,
+    tau_negative: float,
+    loss_type: Literal["default", "gspo", "gspo_token", "cispo", "sapo"],
     loss_avg_mode: Literal["token", "seq"],
+    **kwargs,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     """Compute the clipped policy objective and related metrics for PPO.
 
@@ -688,6 +440,10 @@ def compute_policy_loss(
             The higher clip range used in DAPO. See https://arxiv.org/pdf/2503.14476
         clip_ratio_dual: (float)
             The dual clip range used in Dual-clip PPO. See https://arxiv.org/pdf/1912.09729
+        tau_positive: (float)
+            The temperature for control the positive tokens' clipping in SAPO. See https://arxiv.org/pdf/2511.20347
+        tau_negative: (float)
+            The temperature for control the negative tokens' clipping in SAPO. See https://arxiv.org/pdf/2511.20347
         loss_avg_mode: (Literal["token", "seq"])
             "token": average the loss in the whole batch
             "seq": average the loss in each sequence then average the mean of the means
@@ -706,13 +462,22 @@ def compute_policy_loss(
 
     """
     negative_approx_kl = log_probs - old_log_probs
-    # clamp negative_approx_kl to avoid nan kld
-    negative_approx_kl = torch.clamp(negative_approx_kl, -20.0, 20.0)
-    ratio = torch.exp(negative_approx_kl)
+    if loss_type in ["gspo", "gspo_token"]:
+        # compute sequence-level importance ratio
+        negative_approx_kl_in_seq = VF.masked_mean(negative_approx_kl, response_mask, dim=-1)
+        # combined ratio at token level
+        if loss_type == "gspo_token":
+            log_importance_ratio = negative_approx_kl_in_seq.detach().unsqueeze(-1) + log_probs - log_probs.detach()
+        else:
+            log_importance_ratio = negative_approx_kl_in_seq.unsqueeze(-1) * response_mask
+    else:
+        log_importance_ratio = negative_approx_kl
+
     # clamp the ratio before exp to avoid nan grad
     # see: https://github.com/pytorch/pytorch/issues/10729
+    ratio = torch.exp(torch.clamp(log_importance_ratio, -20.0, 20.0))
     clipped_ratio = torch.exp(
-        torch.clamp(negative_approx_kl, np.log(1.0 - clip_ratio_low), np.log(1.0 + clip_ratio_high))
+        torch.clamp(log_importance_ratio, np.log(1.0 - clip_ratio_low), np.log(1.0 + clip_ratio_high))
     )
 
     # pg metrics
@@ -720,15 +485,24 @@ def compute_policy_loss(
     # use negative log probs as an estimator of entropy loss
     metrics["entropy_loss"] = average_loss(-log_probs, response_mask, mode=loss_avg_mode)
 
-    pg_loss = -advantages * ratio  # -ratio * A
-    pg_loss2 = -advantages * clipped_ratio  # -clip(ratio, 1-clip_low, 1+clip_high) * A
-    pg_loss3 = -advantages * clip_ratio_dual  # -clip_dual * A
+    if loss_type == "cispo":
+        final_pg_loss = -advantages * log_probs * clipped_ratio.detach()
+    elif loss_type == "sapo":
+        positive_token_mask =  (advantages >= 0).float()
+        negative_token_mask =  (advantages < 0).float()
+        gate_negative = 4.0 / tau_negative * torch.sigmoid(tau_negative * (ratio - 1.0))
+        gate_positive = 4.0 / tau_positive * torch.sigmoid(tau_positive * (ratio - 1.0))
+        final_pg_loss = -advantages * (positive_token_mask * gate_positive + negative_token_mask * gate_negative)
+    else:
+        pg_loss = -advantages * ratio  # -ratio * A
+        pg_loss2 = -advantages * clipped_ratio  # -clip(ratio, 1-clip_low, 1+clip_high) * A
+        pg_loss3 = -advantages * clip_ratio_dual  # -clip_dual * A
 
-    clipped_pg_loss_higher = torch.max(pg_loss, pg_loss2)  # clip if pg_loss < pg_loss2
-    metrics["pg_clipfrac_higher"] = (pg_loss < pg_loss2).float()
-    clipped_pg_loss_lower = torch.min(clipped_pg_loss_higher, pg_loss3)  # clip if pg_loss > pg_loss3 and adv < 0
-    final_pg_loss = torch.where(advantages < 0, clipped_pg_loss_lower, clipped_pg_loss_higher)
-    metrics["pg_clipfrac_lower"] = (clipped_pg_loss_higher > pg_loss3).float() * (advantages < 0).float()
+        clipped_pg_loss_higher = torch.max(pg_loss, pg_loss2)  # clip if pg_loss < pg_loss2
+        metrics["pg_clipfrac_higher"] = (pg_loss < pg_loss2).float()
+        clipped_pg_loss_lower = torch.min(clipped_pg_loss_higher, pg_loss3)  # clip if pg_loss > pg_loss3 and adv < 0
+        final_pg_loss = torch.where(advantages < 0, clipped_pg_loss_lower, clipped_pg_loss_higher)
+        metrics["pg_clipfrac_lower"] = (clipped_pg_loss_higher > pg_loss3).float() * (advantages < 0).float()
 
     final_pg_loss = average_loss(final_pg_loss, response_mask, mode=loss_avg_mode)
     metrics = {k: VF.masked_mean(v, response_mask).detach().item() for k, v in metrics.items()}

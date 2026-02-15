@@ -140,6 +140,8 @@ class TensorBoardLogger(Logger):
 
 class WandbLogger(Logger):
     def __init__(self, config: dict[str, Any]) -> None:
+        if not is_package_available("wandb"):
+            raise ImportError("wandb is not installed. Install with: pip install wandb")
         wandb.init(
             project=config["trainer"]["project_name"],
             name=config["trainer"]["experiment_name"],

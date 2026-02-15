@@ -14,21 +14,31 @@
 
 import inspect
 import re
+import time
+from dataclasses import asdict
 from typing import Iterable, Union
 
 import torch
 import torch.distributed as dist
+from peft import PeftModel, get_peft_model_state_dict
 from torch.distributed._tensor import DTensor
 from torch.distributed.checkpoint.state_dict import get_model_state_dict
 from torch.distributed.device_mesh import DeviceMesh
+from torch.distributed.fsdp._runtime_utils import _lazy_init
 from torch.distributed.fsdp.fully_sharded_data_parallel import FullyShardedDataParallel as FSDP
 from transformers import PreTrainedModel
 from vllm import LLM
 from vllm.distributed import parallel_state as vllm_ps
 
 from ...protocol import DataProto, all_gather_data_proto
-from ...utils.fsdp_utils import load_fsdp_model, offload_fsdp_model
+from ...utils.fsdp_utils import (
+    load_fsdp_model,
+    load_fsdp_submodule,
+    offload_fsdp_model,
+    offload_fsdp_submodule,
+)
 from ...utils.model_utils import print_gpu_memory_usage
+from ...utils.vllm_utils import TensorLoRARequest
 from .base import BaseShardingManager
 
 
@@ -45,10 +55,13 @@ class FSDPVLLMShardingManager(BaseShardingManager):
         self.device_mesh = device_mesh
         self.use_param_offload = use_param_offload
         self.loaded = False
+        self.is_lora = isinstance(self.module._fsdp_wrapped_module, PeftModel)
 
         self.world_size = dist.get_world_size()
         self.tp_size = vllm_ps.get_tensor_model_parallel_world_size()
         self.tp_rank = vllm_ps.get_tensor_model_parallel_rank()
+        
+        # vLLM 0.11.0 uses get_tensor_model_parallel_group()
         self.tp_group = vllm_ps.get_tensor_model_parallel_group().device_group
 
         # Record freed bytes to estimate memory usage correctly
@@ -87,21 +100,75 @@ class FSDPVLLMShardingManager(BaseShardingManager):
         self, actor_weights: dict[str, Union[torch.Tensor, DTensor]]
     ) -> Iterable[tuple[str, torch.Tensor]]:
         for name, tensor in actor_weights.items():
-            yield name, tensor.full_tensor() if self.world_size != 1 else tensor
+            yield name, tensor.full_tensor() if isinstance(tensor, DTensor) else tensor
+
+    def _collect_lora_weights(self) -> dict:
+        """Collect LoRA weights from each transformer layer."""
+        # CRITICAL: Initialize the root FSDP module's lazy state BEFORE accessing
+        # any sub-module state dicts. Without this, get_model_state_dict(submodule)
+        # triggers _lazy_init on sub-FSDP modules, which incorrectly sets _is_root=True
+        # on them (since the root hasn't been initialized yet). This corrupts the FSDP
+        # hierarchy and causes "Non-root FSDP instance's `_is_root` should not have been
+        # set yet or should have been set to `False`" on the next forward pass.
+        _lazy_init(self.module, self.module)
+
+        lora_weights = {}
+        peft_model = getattr(self.module, "_fsdp_wrapped_module", self.module)
+        for name, submodule in self.module.named_modules():
+            # Transformer layers are typically named ...layers.N (numeric suffix).
+            if not name.rsplit("layers.", 1)[-1].isdigit():
+                continue
+
+            if self.use_param_offload:
+                load_fsdp_submodule(submodule)
+
+            peft_prefix = name.replace("_fsdp_wrapped_module.base_model.model.", "base_model.model.")
+            layer_weights = get_model_state_dict(submodule)
+            layer_lora_weights = get_peft_model_state_dict(peft_model, state_dict=layer_weights)
+            for lora_module_name, lora_weight in layer_lora_weights.items():
+                key = f"{peft_prefix}.{lora_module_name}"
+                if isinstance(lora_weight, DTensor):
+                    lora_weights[key] = lora_weight.full_tensor().detach().cpu()
+                else:
+                    lora_weights[key] = lora_weight.detach().cpu()
+
+            if self.use_param_offload:
+                offload_fsdp_submodule(submodule)
+
+            torch.cuda.empty_cache()
+
+        return lora_weights
 
     def _sync_weight_to_vllm(self):
-        if self.use_param_offload:
+        if self.use_param_offload and not self.is_lora:
             load_fsdp_model(self.module)
 
-        actor_weights = get_model_state_dict(self.module)
-        actor_weights = self._rename_weight_keys(actor_weights, self.module._fsdp_wrapped_module)
+        if self.is_lora:
+            peft_config = self.module._fsdp_wrapped_module.peft_config.get("default", None)
+            actor_weights = self._collect_lora_weights()
+        else:
+            actor_weights = get_model_state_dict(self.module)
+            actor_weights = self._rename_weight_keys(actor_weights, self.module._fsdp_wrapped_module)
+
         print_gpu_memory_usage("After gather model weights in sharding manager")
 
         model = self.inference_engine.llm_engine.model_executor.driver_worker.worker.model_runner.model
-        model.load_weights(self._make_weight_iterator(actor_weights))
+        if not self.is_lora:
+            model.load_weights(self._make_weight_iterator(actor_weights))
+        else:
+            lora_int_id = int(time.time_ns() % 0x7FFFFFFF)
+            lora_reqest = TensorLoRARequest(
+                lora_name=f"{lora_int_id}",
+                lora_int_id=lora_int_id,
+                lora_path="simon_lora_path",
+                peft_config=asdict(peft_config),
+                lora_tensors=actor_weights,
+            )
+            self.inference_engine.llm_engine.add_lora(lora_reqest)
+            print_gpu_memory_usage("After load LoRA weights in sharding manager")
 
         del actor_weights
-        if self.use_param_offload:
+        if self.use_param_offload and not self.is_lora:
             offload_fsdp_model(self.module)
 
         torch.cuda.empty_cache()
