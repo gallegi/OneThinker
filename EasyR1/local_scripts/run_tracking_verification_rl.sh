@@ -26,9 +26,9 @@ MODEL_SIZE="2b"  # Change to "2b" to use Qwen3-VL-2B-Instruct
 # --- Paths (EDIT THESE) ---
 if [ "${MODEL_SIZE}" = "2b" ]; then
     MODEL_PATH="Qwen/Qwen3-VL-2B-Instruct"
-    TP_SIZE=2            # Tensor parallel size for 2B model (can use 1 or 2)
-    ROLLOUT_BS=16        # Can use larger batch size for 2B
-    GLOBAL_BS=8         # Can use larger batch size for 2B
+    TP_SIZE=1            # Tensor parallel size for 2B model (can use 1 or 2)
+    ROLLOUT_BS=2        # Can use larger batch size for 2B
+    GLOBAL_BS=1         # Can use larger batch size for 2B
 else
     MODEL_PATH="Qwen/Qwen3-VL-4B-Instruct"
     TP_SIZE=4            # Tensor parallel size for 4B model
@@ -37,15 +37,15 @@ else
 fi
 
 # Training data JSON produced by gen_tracking_verification_data.py
-TRAIN_FILE="/graphics/scratch3/datasets/sav_train/tracking_verification_data/tracking_verification_train.json"
+TRAIN_FILE="/graphics/scratch2/students/nguyenth/SAV/vlm_formatted_data/tracking_verification_train.json"
 
 # Base directory: image paths in TRAIN_FILE are relative to this
-IMAGE_DIR="/graphics/scratch3/datasets/sav_train/tracking_verification_data/images"
+IMAGE_DIR="/graphics/scratch2/students/nguyenth/SAV/vlm_formatted_data/images"
 
 # --- Training hyperparameters ---
 MB_PER_UPDATE=1      # Micro batch per device for update
 MB_PER_EXP=1         # Micro batch per device for experience
-N_GPUS_PER_NODE=4
+N_GPUS_PER_NODE=2
 NNODES=1
 
 # --- LoRA config ---
@@ -58,7 +58,7 @@ cd "${EASYR1_DIR}"
 # Get absolute path to reward function
 REWARD_FUNCTION="${EASYR1_DIR}/verl/reward_function/tracking_verification_reward.py:compute_score"
 
-python3 -m verl.trainer.main \
+CUDA_VISIBLE_DEVICES=1,2 python3 -m verl.trainer.main \
     config=examples/tracking_verification_ema_grpo.yaml \
     data.train_files="${TRAIN_FILE}" \
     data.val_files="${TRAIN_FILE}" \
@@ -75,8 +75,8 @@ python3 -m verl.trainer.main \
     worker.rollout.tensor_parallel_size="${TP_SIZE}" \
     algorithm.filter_low=0.01 \
     algorithm.filter_high=0.99 \
-    algorithm.online_filtering=true \
-    algorithm.filter_key=accuracy \
+    algorithm.online_filtering=false \
+    algorithm.filter_key=recognition \
     trainer.project_name="${project_name}" \
     trainer.experiment_name="${exp_name}" \
     trainer.n_gpus_per_node="${N_GPUS_PER_NODE}" \

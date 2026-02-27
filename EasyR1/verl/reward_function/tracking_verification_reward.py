@@ -8,21 +8,21 @@ This task asks the VLM to:
 
 Expected model output format:
     <think>...</think>
-    <answer>{"assessment": "CORRECT"}</answer>
+    <answer>{"visible": false, "box_2d": [0,0,0,0]}</answer>
   or:
     <think>...</think>
-    <answer>{"assessment": "INCORRECT", "boxes": [x1, y1, x2, y2]}</answer>
+    <answer>{"visible": true, "boxes": [x1, y1, x2, y2]}</answer>
 
 Ground truth format (in the "answer" / "ground_truth" field):
-    {"assessment": "CORRECT"} or {"assessment": "INCORRECT", "boxes": [x1, y1, x2, y2]}
+    {"visible": false, "box_2d": [0,0,0,0]} or {"visible": true, "boxes": [x1, y1, x2, y2]}
 
 Reward components (decoupled design — no bias toward CORRECT or INCORRECT):
     - format:     Does the response follow <think>...<answer>...</answer> structure?
     - structure:  Is the <answer> content valid JSON with the right keys?
-    - assessment: Did the model get CORRECT/INCORRECT right? (symmetric — same reward either way)
-    - bbox:       For INCORRECT cases, how good is the correction bounding box? (IoU)
+    - recognition: Did the model output the correct visibility status
+    - bbox:       How good is the bounding box
 
-    overall = assessment_weight * assessment
+    overall = recognition_weight * recognition
             + bbox_weight * bbox
             + format_weight * format
             + structure
@@ -95,7 +95,9 @@ def _json(s: str):
 
 
 def iou_2d(box1: List[float], box2: List[float]) -> float:
-    """Compute 2D bounding box IoU."""
+    """Compute 2D bounding box IoU
+        Boxes are in format [x1, y1, x2, y2]
+        If both boxes are [0,0,0,0], return 1.0 (special case for "not visible")"""
     if not _is_list_of_numbers(box1, 4) or not _is_list_of_numbers(box2, 4):
         return 0.0
     try:
@@ -103,6 +105,8 @@ def iou_2d(box1: List[float], box2: List[float]) -> float:
         X1, Y1, X2, Y2 = map(float, box2)
     except Exception:
         return 0.0
+    if x1 == x2 == y1 == y2 == 0 and X1 == X2 == Y1 == Y2 == 0:
+        return 1.0
     inter_x1, inter_y1 = max(x1, X1), max(y1, Y1)
     inter_x2, inter_y2 = min(x2, X2), min(y2, Y2)
     inter_area = max(0.0, inter_x2 - inter_x1) * max(0.0, inter_y2 - inter_y1)
@@ -123,32 +127,31 @@ def tag_format_reward(response: str) -> float:
 def structure_reward(answer_text: str) -> float:
     """
     0.5 if the *answer* content is well-formed JSON with correct keys.
-    Checks: {"assessment": "CORRECT"} or {"assessment": "INCORRECT", "boxes": [4 nums]}
+    Checks: {"visible": false, "box_2d": [0,0,0,0]} or {"visible": true, "boxes": [x1, y1, x2, y2]}
     """
     obj = _json(answer_text)
     if not isinstance(obj, dict):
         return 0.0
-    assessment = obj.get("assessment")
-    if assessment not in ("CORRECT", "INCORRECT"):
-        return 0.0
-    if assessment == "CORRECT":
-        return 0.5
-    # INCORRECT – must have boxes
-    boxes = obj.get("boxes")
-    if _is_list_of_numbers(boxes, 4):
-        return 0.5
-    return 0.0
+
+    # check key: visible
+    is_visible = obj.get("visible")
+    rw_visible = 0
+    if isinstance(is_visible, bool):
+        rw_visible = 0.25
+   
+    # Check key: box_2d
+    rw_box = 0
+    box_2d = obj.get("box_2d")
+    if _is_list_of_numbers(box_2d, 4):
+        rw_box = 0.25
+    return rw_visible + rw_box
 
 
-def assessment_reward(response: str, ground_truth: str) -> float:
+def recognition_reward(response: str, ground_truth: str) -> float:
     """
-    Symmetric assessment reward ∈ {0.0, 1.0}:
-      - 1.0 if predicted assessment matches GT assessment
-      - 0.0 otherwise (wrong assessment or unparseable)
-
-    This is intentionally symmetric: the model gets the SAME reward for
-    correctly predicting CORRECT as for correctly predicting INCORRECT.
-    No bias toward either class.
+    Visibility reward ∈ {0.0, 1.0}:
+      - 1.0 if model correctly predicts the visibility status
+      - 0.0 otherwise
     """
     ans = extract_answer(response) or ""
     pred = _json(ans)
@@ -156,22 +159,20 @@ def assessment_reward(response: str, ground_truth: str) -> float:
     if not isinstance(pred, dict) or not isinstance(gt, dict):
         return 0.0
 
-    pred_assessment = pred.get("assessment")
-    gt_assessment = gt.get("assessment")
-    if pred_assessment not in ("CORRECT", "INCORRECT"):
+    pred_visibility = pred.get("visible")
+    gt_visibility = gt.get("visible")
+    if pred_visibility not in (True, False):
         return 0.0
-    if gt_assessment not in ("CORRECT", "INCORRECT"):
+    if gt_visibility not in (True, False):
         return 0.0
 
-    return 1.0 if pred_assessment == gt_assessment else 0.0
+    return 1.0 if pred_visibility == gt_visibility else 0.0
 
 
 def bbox_reward(response: str, ground_truth: str) -> float:
     """
     Bounding box reward ∈ [0.0, 1.0]:
-      - Only non-zero when BOTH pred and GT say INCORRECT
       - Returns IoU(pred_box, gt_box)
-      - 0.0 for CORRECT cases or wrong assessment (no bbox to evaluate)
     """
     ans = extract_answer(response) or ""
     pred = _json(ans)
@@ -179,15 +180,8 @@ def bbox_reward(response: str, ground_truth: str) -> float:
     if not isinstance(pred, dict) or not isinstance(gt, dict):
         return 0.0
 
-    pred_assessment = pred.get("assessment")
-    gt_assessment = gt.get("assessment")
-
-    # Only evaluate bbox when both agree it's INCORRECT
-    if pred_assessment != "INCORRECT" or gt_assessment != "INCORRECT":
-        return 0.0
-
-    pred_boxes = pred.get("boxes")
-    gt_boxes = gt.get("boxes")
+    pred_boxes = pred.get("box_2d")
+    gt_boxes = gt.get("box_2d")
     if pred_boxes is not None and gt_boxes is not None:
         return iou_2d(pred_boxes, gt_boxes)
 
@@ -247,9 +241,9 @@ def _save_viz(
 
     problem_id = str(item.get("problem_id", f"sample_{batch_idx}"))
 
-    # Draw GT bbox in GREEN (if INCORRECT with GT box)
-    if isinstance(gt, dict) and gt.get("assessment") == "INCORRECT":
-        gt_boxes = gt.get("boxes")
+    # Draw GT bbox in GREEN
+    if isinstance(gt, dict):
+        gt_boxes = gt.get("box_2d")
         if _is_list_of_numbers(gt_boxes, 4):
             x1, y1, x2, y2 = [int(v) for v in gt_boxes]
             # Draw dashed-style green box (use thicker lines)
@@ -257,9 +251,9 @@ def _save_viz(
                 draw.rectangle([x1 - offset, y1 - offset, x2 + offset, y2 + offset], outline="lime")
             draw.text((x1, max(0, y1 - 15)), "GT", fill="lime")
 
-    # Draw model prediction bbox in BLUE (if model says INCORRECT)
-    if isinstance(pred, dict) and pred.get("assessment") == "INCORRECT":
-        pred_boxes = pred.get("boxes")
+    # Draw model prediction bbox in BLUE
+    if isinstance(pred, dict):
+        pred_boxes = pred.get("box_2d")
         if _is_list_of_numbers(pred_boxes, 4):
             x1, y1, x2, y2 = [int(v) for v in pred_boxes]
             for offset in range(3):
@@ -267,12 +261,12 @@ def _save_viz(
             draw.text((x1, max(0, y1 - 15)), "PRED", fill="dodgerblue")
 
     # Add text overlay with summary
-    gt_assessment = gt.get("assessment", "?") if isinstance(gt, dict) else "?"
-    pred_assessment = pred.get("assessment", "?") if isinstance(pred, dict) else "PARSE_FAIL"
+    gt_is_visible = gt.get("visible", "?") if isinstance(gt, dict) else "?"
+    pred_is_visible = pred.get("visible", "?") if isinstance(pred, dict) else "PARSE_FAIL"
     score = result.get("overall", 0.0)
 
     # Write summary at top of image
-    summary = f"GT:{gt_assessment} | Pred:{pred_assessment} | Score:{score:.2f}"
+    summary = f"GT visiblility:{gt_is_visible} | Pred visibility:{pred_is_visible} | Score:{score:.2f}"
     draw.rectangle([0, 0, len(summary) * 8, 18], fill="black")
     draw.text((2, 2), summary, fill="white")
 
@@ -289,15 +283,15 @@ def _save_viz(
     txt_path = img_path.replace(".jpg", ".txt")
     with open(txt_path, "w") as f:
         f.write(f"problem_id: {problem_id}\n")
-        f.write(f"gt_assessment: {gt_assessment}\n")
-        f.write(f"pred_assessment: {pred_assessment}\n")
+        f.write(f"gt_visibility: {gt_is_visible}\n")
+        f.write(f"pred_visibility: {pred_is_visible}\n")
         f.write(f"scores: {json.dumps(result)}\n")
-        if isinstance(gt, dict) and gt.get("boxes"):
-            f.write(f"gt_bbox: {gt['boxes']}\n")
-        if isinstance(pred, dict) and pred.get("boxes"):
-            f.write(f"pred_bbox: {pred['boxes']}\n")
-            if isinstance(gt, dict) and gt.get("boxes"):
-                f.write(f"bbox_iou: {iou_2d(pred['boxes'], gt['boxes']):.4f}\n")
+        if isinstance(gt, dict) and gt.get("box_2d"):
+            f.write(f"gt_bbox: {gt['box_2d']}\n")
+        if isinstance(pred, dict) and pred.get("box_2d"):
+            f.write(f"pred_bbox: {pred['box_2d']}\n")
+            if isinstance(gt, dict) and gt.get("box_2d"):
+                f.write(f"bbox_iou: {iou_2d(pred['box_2d'], gt['box_2d']):.4f}\n")
         f.write(f"\nmodel_output:\n{item.get('response', '')}\n")
 
 
@@ -306,7 +300,7 @@ def _save_viz(
 # ---------------------
 def compute_score(
     reward_inputs: List[Dict[str, Any]],
-    assessment_weight: float = 0.6,
+    recognition_weight: float = 0.6,
     bbox_weight: float = 0.3,
     format_weight: float = 0.1,
     viz_dir: Optional[str] = None,
@@ -320,13 +314,13 @@ def compute_score(
         {
             "response": str,        # Model's full output
             "response_length": int,
-            "ground_truth": str,    # JSON string: {"assessment": "CORRECT"} or {"assessment": "INCORRECT", "boxes": [...]}
+            "ground_truth": str,    # JSON string: {"visible": false, "box_2d": [0,0,0,0]} or {"visible": false, "box_2d": [...]}
             # Optional extra fields passed from non_tensor_batch:
             "problem_id": str,      # Sequence identifier
             "image_paths": str,     # JSON-encoded list of image paths
         }
 
-    Returns: list of dict with keys {overall, format, assessment, bbox, structure_reward}
+    Returns: list of dict with keys {overall, format, recognition, bbox, structure_reward}
 
     Visualization:
         If viz_dir is set, saves annotated query-frame images every viz_every_n_calls
@@ -336,7 +330,7 @@ def compute_score(
           - BLUE box: Model's predicted bbox
 
     Reward design (decoupled):
-        overall = assessment_weight * assessment
+        overall = recognition_weight * recognition
                 + bbox_weight * bbox
                 + format_weight * format
                 + structure
@@ -346,9 +340,9 @@ def compute_score(
         - Correct INCORRECT, perfect bbox:       0.6*1 + 0.3*1 + 0.1*1 + 0.5 = 1.5
         - Correct INCORRECT, IoU=0.5:            0.6*1 + 0.3*0.5 + 0.1*1 + 0.5 = 1.35
         - Correct INCORRECT, IoU=0.0:            0.6*1 + 0.3*0 + 0.1*1 + 0.5 = 1.2
-        - Wrong assessment:                      0.6*0 + 0.3*0 + 0.1*1 + 0.5 = 0.6
+        - Wrong recognition:                      0.6*0 + 0.3*0 + 0.1*1 + 0.5 = 0.6
 
-    Key property: Assessment reward is SYMMETRIC (1.0 for either correct
+    Key property: Recognition reward is SYMMETRIC (1.0 for either correct
     CORRECT or correct INCORRECT). No bias toward always predicting one class.
     """
     if not isinstance(reward_inputs, list):
@@ -380,14 +374,14 @@ def compute_score(
             ans = extract_answer(response) or ""
             s_reward = structure_reward(ans) if f_score > 0 else 0.0
 
-            # 3) Assessment reward (symmetric: same for CORRECT and INCORRECT)
-            a_score = assessment_reward(response, gt_extracted)
+            # 3) Recognition reward
+            a_score = recognition_reward(response, gt_extracted)
 
             # 4) Bbox reward (only for correct INCORRECT predictions)
             b_score = bbox_reward(response, gt_extracted)
 
             overall = (
-                assessment_weight * a_score
+                recognition_weight * a_score
                 + bbox_weight * b_score
                 + format_weight * f_score
                 + s_reward
@@ -396,7 +390,7 @@ def compute_score(
             results.append({
                 "overall": float(overall),
                 "format": float(f_score),
-                "assessment": float(a_score),
+                "recognition": float(a_score),
                 "bbox": float(b_score),
                 "structure_reward": float(s_reward),
             })
@@ -406,7 +400,7 @@ def compute_score(
             results.append({
                 "overall": 0.0,
                 "format": 0.0,
-                "assessment": 0.0,
+                "recognition": 0.0,
                 "bbox": 0.0,
                 "structure_reward": 0.0,
             })
@@ -422,7 +416,7 @@ def compute_score(
             print({
                 "overall": results[idx]["overall"],
                 "format": results[idx]["format"],
-                "assessment": results[idx]["assessment"],
+                "recognition": results[idx]["recognition"],
                 "bbox": results[idx]["bbox"],
                 "structure_reward": results[idx]["structure_reward"],
             })
